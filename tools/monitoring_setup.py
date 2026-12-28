@@ -78,7 +78,14 @@ RECOMMENDED_ALERT_RULES: List[Dict[str, Any]] = [
     },
     {
         "name": "HighMemoryUsage",
-        "expr": "process_resident_memory_bytes / process_resident_memory_bytes > 0.9",
+        # One capacity per host, even with duplicate scrapes. If exporters
+        # disagree, do not guess. Keep the labels of each resident process.
+        "expr": (
+            "process_resident_memory_bytes / on (cluster, instance) group_left() "
+            '((min by (cluster, instance) (machine_memory_bytes{instance!=""}) '
+            '== max by (cluster, instance) (machine_memory_bytes{instance!=""})) > 0) '
+            "> 0.9"
+        ),
         "duration": "10m",
         "severity": "warning",
         "summary": "High memory usage on {{$labels.instance}}",

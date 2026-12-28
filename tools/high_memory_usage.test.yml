@@ -1,0 +1,84 @@
+rule_files: [alerts.yml]
+evaluation_interval: 30s
+tests:
+  - name: Each process uses the capacity of its own host
+    interval: 30s
+    input_series:
+      # Two processes, two identical capacity reports, just one hot process.
+      - series: 'process_resident_memory_bytes{instance="h",job="api",pid="7",cluster="east"}'
+        values: '95+0x20'
+      - series: 'process_resident_memory_bytes{instance="h",job="api",pid="8",cluster="east"}'
+        values: '10+0x20'
+      - series: 'machine_memory_bytes{instance="h",job="host",cluster="east"}'
+        values: '100+0x20'
+      - series: 'machine_memory_bytes{instance="h",job="mirror",cluster="east"}'
+        values: '100+0x20'
+      # Same instance name in a different cluster with more capacity.
+      - series: 'process_resident_memory_bytes{instance="h",job="api",pid="7",cluster="west"}'
+        values: '95+0x20'
+      - series: 'machine_memory_bytes{instance="h",job="host",cluster="west"}'
+        values: '200+0x20'
+    alert_rule_test:
+      - eval_time: 9m30s
+        alertname: HighMemoryUsage
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: HighMemoryUsage
+        exp_alerts:
+          - exp_labels: {instance: h, job: api, pid: "7", cluster: east, severity: warning}
+            exp_annotations:
+              summary: High memory usage on h
+              description: Memory usage is above 90% for 10 minutes
+
+  - name: Exact threshold clears the alert and restarts the timer
+    interval: 30s
+    input_series:
+      - series: 'process_resident_memory_bytes{instance="s",job="api"}'
+        values: '91+0x20 90 92+0x20'
+      - series: 'machine_memory_bytes{instance="s",job="host"}'
+        values: '100+0x42'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighMemoryUsage
+        exp_alerts: &hot
+          - exp_labels: {instance: s, job: api, severity: warning}
+            exp_annotations:
+              summary: High memory usage on s
+              description: Memory usage is above 90% for 10 minutes
+      - eval_time: 10m30s
+        alertname: HighMemoryUsage
+        exp_alerts: []
+      - eval_time: 20m30s
+        alertname: HighMemoryUsage
+        exp_alerts: []
+      - eval_time: 21m
+        alertname: HighMemoryUsage
+        exp_alerts: *hot
+
+  - name: No ratio without a positive unambiguous host capacity
+    interval: 30s
+    input_series:
+      - series: 'process_resident_memory_bytes{instance="zero"}'
+        values: '99+0x20'
+      - series: 'machine_memory_bytes{instance="zero"}'
+        values: '0+0x20'
+      - series: 'process_resident_memory_bytes{instance="negative"}'
+        values: '99+0x20'
+      - series: 'machine_memory_bytes{instance="negative"}'
+        values: '-1+0x20'
+      - series: 'process_resident_memory_bytes{instance="missing"}'
+        values: '99+0x20'
+      - series: 'process_resident_memory_bytes{job="unknown"}'
+        values: '99+0x20'
+      - series: 'machine_memory_bytes{job="unknown"}'
+        values: '100+0x20'
+      - series: 'process_resident_memory_bytes{instance="conflict"}'
+        values: '99+0x20'
+      - series: 'machine_memory_bytes{instance="conflict",job="a"}'
+        values: '90+0x20'
+      - series: 'machine_memory_bytes{instance="conflict",job="b"}'
+        values: '100+0x20'
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HighMemoryUsage
+        exp_alerts: []
