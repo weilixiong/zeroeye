@@ -25,6 +25,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -78,7 +79,7 @@ RECOMMENDED_ALERT_RULES: List[Dict[str, Any]] = [
     },
     {
         "name": "HighMemoryUsage",
-        "expr": "process_resident_memory_bytes / process_resident_memory_bytes > 0.9",
+        "expr": "process_resident_memory_bytes / on(instance) (machine_memory_bytes > 0) > 0.9",
         "duration": "10m",
         "severity": "warning",
         "summary": "High memory usage on {{$labels.instance}}",
@@ -146,10 +147,60 @@ RECOMMENDED_RECORDING_RULES: List[Dict[str, Any]] = [
     {"name": "job:http_requests_total:rate5m", "expr": "sum(rate(http_requests_total[5m])) by (job)"},
     {"name": "job:http_error_rate:rate5m", "expr": "sum(rate(http_errors_total[5m])) by (job) / sum(rate(http_requests_total[5m])) by (job)"},
     {"name": "job:http_latency_p99:rate5m", "expr": "histogram_quantile(0.99, sum(rate(http_request_duration_seconds_bucket[5m])) by (le, job))"},
-    {"name": "instance:memory_usage:ratio", "expr": "process_resident_memory_bytes / machine_memory_bytes"},
+    {"name": "instance:memory_usage:ratio", "expr": "process_resident_memory_bytes / on(instance) (machine_memory_bytes > 0)"},
     {"name": "instance:cpu_usage:ratio", "expr": "rate(process_cpu_seconds_total[5m])"},
     {"name": "service:uptime:days", "expr": "time() - process_start_time_seconds{job=~'.+'}"},
 ]
+
+# A bare metric selector, optionally with label matchers, e.g.
+# `up` or `process_resident_memory_bytes{job="app"}`.
+_METRIC_SELECTOR = r"[a-zA-Z_:][a-zA-Z0-9_:]*(?:\{[^{}]*\})?"
+
+# Optional vector-matching modifiers that may appear between the `/` and the
+# right-hand operand: on(...), ignoring(...), group_left(...), group_right(...).
+_MATCH_MODIFIERS = (
+    r"(?:\s+(?:on|ignoring)\s*\([^)]*\)"
+    r"|\s+group_(?:left|right)(?:\s*\([^)]*\))?)*"
+)
+
+# Matches `metric / metric` — a metric selector divided by itself, which in
+# PromQL always evaluates to 1 for any nonzero value. This was the original
+# HighMemoryUsage regression:
+#   process_resident_memory_bytes / process_resident_memory_bytes > 0.9
+_SELF_DIVISION_RE = re.compile(
+    rf"({_METRIC_SELECTOR})\s*/\s*{_MATCH_MODIFIERS}\s*\1(?![a-zA-Z0-9_:])"
+)
+
+
+def find_self_dividing_metrics(expr: str) -> List[str]:
+    """Return metric selectors divided by themselves in a PromQL expression.
+
+    Handles optional vector-matching modifiers between the operands, so both
+    `metric / metric` and `metric / on(instance) metric` are flagged. A
+    lookahead on the trailing boundary prevents false positives on metrics
+    that share a prefix (e.g. `foo / foo_total`).
+    """
+    return [match.group(1) for match in _SELF_DIVISION_RE.finditer(expr)]
+
+
+def validate_alert_rules(rules: List[Dict[str, Any]]) -> bool:
+    """Statically validate rule expressions for self-dividing ratios.
+
+    Prints one line per rule and returns True when every expression is clean.
+    A rule is flagged when a metric selector is divided by itself (see
+    find_self_dividing_metrics), which silently makes the alert fire for any
+    nonzero value instead of reflecting real resource usage.
+    """
+    all_ok = True
+    for rule in rules:
+        name = rule.get("name") or rule.get("expr", "<unnamed>")
+        offenders = find_self_dividing_metrics(rule.get("expr", ""))
+        if offenders:
+            print(f"  {name}: FAIL - divided by itself: {', '.join(offenders)}")
+            all_ok = False
+        else:
+            print(f"  {name}: OK")
+    return all_ok
 
 
 def http_request(method: str, url: str, data: Any = None,
@@ -429,6 +480,12 @@ def main():
 
     if args.validate:
         print("Validating monitoring configuration...")
+
+        print("Alert rules:")
+        rules_ok = validate_alert_rules(RECOMMENDED_ALERT_RULES)
+        print("Recording rules:")
+        recording_ok = validate_alert_rules(RECOMMENDED_RECORDING_RULES)
+
         configs_to_check = [
             args.prometheus_url,
             args.alertmanager_url,
@@ -441,7 +498,7 @@ def main():
             else:
                 print(f"  {url}: FAILED")
                 all_ok = False
-        return 0 if all_ok else 1
+        return 0 if (rules_ok and recording_ok and all_ok) else 1
 
     parser.print_help()
     return 0
